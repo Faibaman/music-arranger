@@ -1,7 +1,9 @@
 import hashlib
 import json
+import re
 import shutil
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -16,6 +18,7 @@ folders = [
 ]
 log_file = music_root / "watcher.log"
 art_cache = {}
+USER_AGENT = "MusicArranger/1.0 (https://github.com/Faibaman/music-arranger)"
 
 
 def log(msg):
@@ -28,14 +31,30 @@ def log(msg):
         pass
 
 
+# Bracketed text with these words marks a different version, so it is kept.
+VERSION_WORDS = re.compile(
+    r"\b(remix|live|acoustic|instrumental|cover|edit|mix|version|sped up|slowed|reprise|karaoke|part|pt)\b",
+    re.IGNORECASE,
+)
+
+
 def strip_brackets(s):
-    out, depth = [], 0
+    out, group, depth = [], [], 0
     for ch in s:
         if ch in "([{【":
             depth += 1
+            group.append(ch)
         elif ch in ")]}】" and depth > 0:
             depth -= 1
-        elif depth == 0:
+            group.append(ch)
+            if depth == 0:
+                text = "".join(group)
+                if VERSION_WORDS.search(text):
+                    out.append(text)
+                group = []
+        elif depth:
+            group.append(ch)
+        else:
             out.append(ch)
     return "".join(out)
 
@@ -77,6 +96,11 @@ def primary_artist(raw):
             s = s[:idx].strip()
             low = s.lower()
     return s
+
+
+def same_artist(a, b):
+    a, b = match_text(primary_artist(a)), match_text(primary_artist(b))
+    return not a or not b or a == b
 
 
 def get_dur(p):
@@ -128,63 +152,127 @@ def parse_from_filename(stem):
     return "", cleaned
 
 
+def match_text(s):
+    s = unicodedata.normalize("NFKD", strip_brackets(s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join("".join(c if c.isalnum() else " " for c in s).split())
+
+
+def is_match(artist, title, found_artist, found_title):
+    def has(haystack, needle):
+        return f" {needle} " in f" {haystack} "
+
+    t, ft = match_text(title), match_text(found_title)
+    if not t or not ft or not (has(ft, t) or has(t, ft)):
+        return False
+    a, fa = match_text(artist), match_text(found_artist)
+    if not a:
+        return t == ft
+    return bool(fa) and (has(fa, a) or has(a, fa))
+
+
+def http_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        return resp.read()
+
+
+def get_json(url, **params):
+    return json.loads(http_get(f"{url}?{urllib.parse.urlencode(params)}").decode("utf-8"))
+
+
+# Each search function yields image URLs for results that match the track.
+def search_itunes(artist, title):
+    data = get_json("https://itunes.apple.com/search", term=f"{artist} {title}".strip(),
+                    media="music", entity="song", limit=10)
+    for item in data.get("results", []):
+        url = item.get("artworkUrl100")
+        if url and is_match(artist, title, item.get("artistName"), item.get("trackName")):
+            yield url.replace("100x100bb", "600x600bb")
+
+
+def search_deezer(artist, title):
+    data = get_json("https://api.deezer.com/search", q=f"{artist} {title}".strip(), limit=10)
+    for item in data.get("data", []):
+        url = item.get("album", {}).get("cover_xl")
+        if url and is_match(artist, title, item.get("artist", {}).get("name"), item.get("title")):
+            yield url
+
+
+def search_audiodb(artist, title):
+    if not artist:
+        return
+    data = get_json("https://www.theaudiodb.com/api/v1/json/123/searchtrack.php", s=artist, t=title)
+    for item in data.get("track") or []:
+        if not is_match(artist, title, item.get("strArtist"), item.get("strTrack")):
+            continue
+        if item.get("strTrackThumb"):
+            yield item["strTrackThumb"]
+        elif item.get("idAlbum"):
+            albums = get_json("https://www.theaudiodb.com/api/v1/json/123/album.php", m=item["idAlbum"])
+            for album in albums.get("album") or []:
+                if album.get("strAlbumThumb"):
+                    yield album["strAlbumThumb"]
+
+
+def search_musicbrainz(artist, title):
+    if not artist:
+        return
+    time.sleep(1.1)  # MusicBrainz allows about one request per second
+    safe_a, safe_t = (x.replace("\\", " ").replace('"', " ") for x in (artist, title))
+    data = get_json("https://musicbrainz.org/ws/2/recording",
+                    query=f'recording:"{safe_t}" AND artist:"{safe_a}"', fmt="json", limit=5)
+    for rec in data.get("recordings", []):
+        found = " ".join(c.get("name", "") for c in rec.get("artist-credit", []))
+        if is_match(artist, title, found, rec.get("title")):
+            for release in rec.get("releases", [])[:3]:
+                yield f"https://coverartarchive.org/release/{release['id']}/front-500"
+
+
+ART_SOURCES = [
+    ("iTunes", search_itunes),
+    ("Deezer", search_deezer),
+    ("TheAudioDB", search_audiodb),
+    ("MusicBrainz", search_musicbrainz),
+]
+
+
+def image_mime(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    return ""
+
+
 def fetch_track_artwork(artist_name, title_name):
-    a_clean = primary_artist(artist_name or "")
-    t_clean = (title_name or "").strip()
-    cache_key = f"{a_clean.lower()}|{t_clean.lower()}"
-    if not a_clean and not t_clean:
+    """Return (image bytes, mime type, source name), or None if nothing matches."""
+    artist = primary_artist(artist_name or "")
+    title = (title_name or "").strip()
+    if not title:
         return None
+    cache_key = f"{artist.lower()}|{title.lower()}"
     if cache_key in art_cache:
         return art_cache[cache_key]
 
-    img_bytes = None
-    queries = []
-    if a_clean and t_clean:
-        queries.append((f"{a_clean} {t_clean}", "song"))
-    if a_clean:
-        queries.append((a_clean, "album"))
-
-    for term, entity in queries:
-        q = urllib.parse.quote(term)
-        url = f"https://itunes.apple.com/search?term={q}&media=music&entity={entity}&limit=5"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    result = None
+    for source, search in ART_SOURCES:
         try:
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                results = json.loads(resp.read().decode("utf-8")).get("results", [])
-            chosen = None
-            a_low = a_clean.lower()
-            t_low = t_clean.lower()
+            for url in search(artist, title):
+                try:
+                    data = http_get(url)
+                except Exception:
+                    continue
+                if image_mime(data):
+                    result = (data, image_mime(data), source)
+                    break
+        except Exception as e:
+            log(f"[Art] {source} search failed: {e}")
+        if result:
+            break
 
-            if entity == "song":
-                for item in results:
-                    if (
-                        t_low in item.get("trackName", "").lower()
-                        and (not a_low or a_low in item.get("artistName", "").lower())
-                        and item.get("artworkUrl100")
-                    ):
-                        chosen = item["artworkUrl100"]
-                        break
-            else:
-                for item in results:
-                    if a_low in item.get("artistName", "").lower() and item.get("artworkUrl100"):
-                        chosen = item["artworkUrl100"]
-                        break
-
-            if not chosen and results and results[0].get("artworkUrl100"):
-                chosen = results[0]["artworkUrl100"]
-
-            if chosen:
-                hi_res = chosen.replace("100x100bb", "600x600bb")
-                img_req = urllib.request.Request(hi_res, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(img_req, timeout=12) as img_resp:
-                    img_bytes = img_resp.read()
-                break
-        except Exception:
-            continue
-        time.sleep(0.2)
-
-    art_cache[cache_key] = img_bytes
-    return img_bytes
+    art_cache[cache_key] = result
+    return result
 
 
 def process_folder(folder):
@@ -249,7 +337,8 @@ def process_folder(folder):
             if h:
                 known_hashes[h] = f.name
             title_str = cur_t if cur_t and cur_t.upper() != "NA" else f.stem
-            known_titles[norm_key(title_str)] = (f.name, get_dur(f))
+            artist_str = cur_a if cur_a and cur_a.upper() != "NA" else parse_from_filename(f.stem)[0]
+            known_titles.setdefault(norm_key(title_str), []).append((f.name, get_dur(f), artist_str))
         else:
             new_files.append((f, tags))
 
@@ -285,12 +374,15 @@ def process_folder(folder):
             moved_dups += 1
             continue
 
-        if t_key and t_key in known_titles:
-            match_name, match_dur = known_titles[t_key]
-            if dur == -1 or match_dur == -1 or abs(dur - match_dur) < 15:
-                move_to_duplicates(f, folder, f"already have {match_name}")
-                moved_dups += 1
-                continue
+        match_name = next((
+            name for name, known_dur, known_artist in known_titles.get(t_key, [])
+            if same_artist(artist, known_artist)
+            and (dur == -1 or known_dur == -1 or abs(dur - known_dur) < 15)
+        ), None) if t_key else None
+        if match_name:
+            move_to_duplicates(f, folder, f"already have {match_name}")
+            moved_dups += 1
+            continue
 
         existing_album = str(tags["TALB"]).strip() if "TALB" in tags else ""
         if existing_album.lower().endswith(" collection") or existing_album.upper() == "NA":
@@ -325,17 +417,17 @@ def process_folder(folder):
         target = folder / safe_name
 
         if target != f:
-            if target.exists():
-                move_to_duplicates(f, folder, "target exists")
-                moved_dups += 1
-                continue
+            counter = 2
+            while target.exists() and target != f:
+                target = folder / f"{Path(safe_name).stem} ({counter}).mp3"
+                counter += 1
             f.rename(target)
             f = target
 
         if h:
             known_hashes[h] = f.name
         if t_key:
-            known_titles[t_key] = (f.name, dur)
+            known_titles.setdefault(t_key, []).append((f.name, dur, artist))
         added_count += 1
         log(f"[{folder.name}] Added: {f.name}")
 
@@ -362,12 +454,13 @@ def process_folder(folder):
             raw_t = str(tags["TIT2"]).strip() if "TIT2" in tags else (
                 f.stem.split(" - ", 1)[1] if " - " in f.stem else f.stem
             )
-            img_bytes = fetch_track_artwork(raw_a, raw_t)
-            if img_bytes:
-                tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=img_bytes))
+            art = fetch_track_artwork(raw_a, raw_t)
+            if art:
+                data, mime, source = art
+                tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))
                 art_embedded += 1
                 changed = True
-                log(f"[{folder.name}] [Art] {raw_a} - {raw_t} -> {f.name}")
+                log(f"[{folder.name}] [Art: {source}] {raw_a} - {raw_t} -> {f.name}")
 
         if changed:
             try:

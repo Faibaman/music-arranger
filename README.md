@@ -6,11 +6,11 @@ It runs once over your folders and then exits. Run it again after adding new mus
 
 ## Features
 
-- **Clean names:** renames new tracks to `Artist - Title.mp3`, dropping bracketed text such as `(Official Video)` when it reads details from the filename
+- **Clean names:** renames new tracks to `Artist - Title.mp3`, dropping extras such as `(Official Video)` when it reads details from the filename
 - **Tag repair:** fills in artist and title, and removes `NA` values and `... Collection` album names
 - **Track numbers:** numbers each folder's tracks in filename order (in the ID3 tag, not the filename)
 - **Duplicate handling:** moves likely duplicates to a `_duplicates` subfolder instead of deleting them
-- **Cover art:** embeds artwork from the iTunes Search API in tracks that have none
+- **Cover art:** searches iTunes, Deezer, TheAudioDB and MusicBrainz (Cover Art Archive), in that order, for tracks that have none. No API keys needed
 - **Logging:** prints each action and saves it to `Music/watcher.log`
 
 ## Requirements
@@ -69,19 +69,19 @@ Then every MP3 in the folder is renumbered, and missing covers are fetched.
 A new track counts as a duplicate if any of these is true:
 
 - It is byte-for-byte identical to a track already there.
-- Its simplified title matches another track and their lengths differ by less than 15 seconds (or a length can't be read).
-- A file with its new name already exists.
+- The artist and title match another track, and their lengths differ by less than 15 seconds (or a length can't be read). A missing artist matches any artist.
+
+Bracketed words such as `Remix`, `Live` or `Acoustic` are kept, so those versions are not treated as the original. If two different tracks end up with the same name, the second gets a number such as `(2)`.
 
 ## Before you run it
 
 > **Back up your music first.** The script changes tags and filenames in place and has no undo or preview mode.
 
-- **Check `_duplicates` before deleting anything.** Title matching ignores the artist and bracketed text, so a remix or another artist's song with the same title can be moved there.
-- **Check the cover art.** If there is no close match, the first search result is used, which may be wrong.
+- **Check `_duplicates` before deleting anything.** Matching by name and length can still be wrong.
+- **Check the cover art.** A cover is added only when artist and title match, but it may come from a compilation or another release.
 - **Track numbers can change** whenever you add music, because the whole folder is renumbered.
-- **Privacy:** artist and title names are sent to Apple's iTunes Search API when looking up covers.
+- **Privacy:** artist and title names are sent to the cover art services above.
 
 ## License
 
 [MIT](LICENSE)
-
