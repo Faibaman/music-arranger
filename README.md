@@ -52,8 +52,28 @@ Only MP3 files directly inside each folder are processed. Subfolders are not sca
 
 ## Usage
 
+Preview first. This shows what would be renamed or moved, and changes nothing:
+
+```bash
+python src/music_watcher.py --dry-run
+```
+
+Then run it:
+
 ```bash
 python src/music_watcher.py
+```
+
+To process other folders without editing the script, list them:
+
+```bash
+python src/music_watcher.py "path/to/folder" "path/to/another"
+```
+
+## Tests
+
+```bash
+python -m unittest discover tests
 ```
 
 ## How it works
@@ -75,7 +95,7 @@ Bracketed words such as `Remix`, `Live` or `Acoustic` are kept, so those version
 
 ## Before you run it
 
-> **Back up your music first.** The script changes tags and filenames in place and has no undo or preview mode.
+> **Back up your music first.** The script changes tags and filenames in place and has no undo. Use `--dry-run` to preview renames and duplicates.
 
 - **Check `_duplicates` before deleting anything.** Matching by name and length can still be wrong.
 - **Check the cover art.** A cover is added only when artist and title match, but it may come from a compilation or another release.

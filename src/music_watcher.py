@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import json
 import re
@@ -18,12 +19,17 @@ folders = [
 ]
 log_file = music_root / "watcher.log"
 art_cache = {}
+source_failures = {}
+dry_run = False
+MAX_SOURCE_FAILURES = 5
 USER_AGENT = "MusicArranger/1.0 (https://github.com/Faibaman/music-arranger)"
 
 
 def log(msg):
     line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | {msg}"
     print(line, flush=True)
+    if dry_run:
+        return
     try:
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -71,19 +77,14 @@ def clean_stem(s):
     return " ".join(s.split()).strip()
 
 
-def norm_key(s):
-    s = clean_stem(s).lower()
-    for dash in (" - ", " – ", " — "):
-        if dash in s:
-            s = s.split(dash, 1)[1]
-            break
-    for noise in (
-        "official music video", "official video", "official audio",
-        "official visualizer", "lyric video", "lyrics", "video oficial",
-        "clip officiel", "performance video", "audio", "hd", "4k",
-        "feat.", "ft."
-    ):
-        s = s.replace(noise, " ")
+NOISE = re.compile(
+    r"\b(official music video|official video|official audio|official visualizer|"
+    r"lyric video|video oficial|clip officiel|performance video|hd|4k)\b|\b(feat|ft)\."
+)
+
+
+def norm_key(title):
+    s = NOISE.sub(" ", strip_brackets(title or "").lower())
     return " ".join("".join(c if c.isalnum() else " " for c in s).split())
 
 
@@ -131,7 +132,37 @@ def is_file_ready(p):
         return False
 
 
+def mp3_files(folder):
+    return [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".mp3"]
+
+
+def safe_filename(artist, title):
+    name = f"{artist} - {title}" if artist else title
+    name = "".join(c for c in name if c not in '<>:"/\\|?*' and c.isprintable())
+    # Most filesystems allow 255 bytes; leave room for " (2).mp3".
+    name = name.encode("utf-8")[:240].decode("utf-8", "ignore").strip(" .")
+    return f"{name}.mp3" if name else ""
+
+
+def free_path(folder, name, current):
+    target = folder / name
+    counter = 2
+    # samefile allows a change of letter case on case-insensitive storage.
+    while target.exists() and not target.samefile(current):
+        target = folder / f"{Path(name).stem} ({counter}).mp3"
+        counter += 1
+    return target
+
+
+def save_tags(tags, f):
+    if not dry_run:
+        tags.save(f, v2_version=3)
+
+
 def move_to_duplicates(f, folder, reason):
+    if dry_run:
+        log(f"[{folder.name}] Would move to _duplicates ({reason}): {f.name}")
+        return
     dup_dir = folder / "_duplicates"
     dup_dir.mkdir(exist_ok=True)
     dest = dup_dir / f.name
@@ -158,16 +189,20 @@ def match_text(s):
     return " ".join("".join(c if c.isalnum() else " " for c in s).split())
 
 
+def title_text(s):
+    return re.split(r" (?:feat|ft) ", match_text(s))[0]
+
+
 def is_match(artist, title, found_artist, found_title):
     def has(haystack, needle):
         return f" {needle} " in f" {haystack} "
 
-    t, ft = match_text(title), match_text(found_title)
-    if not t or not ft or not (has(ft, t) or has(t, ft)):
+    t = title_text(title)
+    if not t or t != title_text(found_title):
         return False
     a, fa = match_text(artist), match_text(found_artist)
     if not a:
-        return t == ft
+        return True
     return bool(fa) and (has(fa, a) or has(a, fa))
 
 
@@ -257,6 +292,8 @@ def fetch_track_artwork(artist_name, title_name):
 
     result = None
     for source, search in ART_SOURCES:
+        if source_failures.get(source, 0) >= MAX_SOURCE_FAILURES:
+            continue
         try:
             for url in search(artist, title):
                 try:
@@ -266,8 +303,12 @@ def fetch_track_artwork(artist_name, title_name):
                 if image_mime(data):
                     result = (data, image_mime(data), source)
                     break
+            source_failures[source] = 0
         except Exception as e:
             log(f"[Art] {source} search failed: {e}")
+            source_failures[source] = source_failures.get(source, 0) + 1
+            if source_failures[source] == MAX_SOURCE_FAILURES:
+                log(f"[Art] Skipping {source} for the rest of this run")
         if result:
             break
 
@@ -276,7 +317,8 @@ def fetch_track_artwork(artist_name, title_name):
 
 
 def process_folder(folder):
-    if not folder.exists():
+    if not folder.is_dir():
+        log(f"Folder not found, skipped: {folder}")
         return
 
     known_hashes = {}
@@ -284,7 +326,7 @@ def process_folder(folder):
     new_files = []
     repaired_na = 0
 
-    for f in sorted(folder.glob("*.mp3"), key=lambda p: p.stat().st_mtime):
+    for f in sorted(mp3_files(folder), key=lambda p: p.stat().st_mtime):
         if not is_file_ready(f):
             continue
         try:
@@ -327,7 +369,7 @@ def process_folder(folder):
                     if new_aa:
                         tags.add(TPE2(encoding=Encoding.UTF16, text=new_aa))
                 try:
-                    tags.save(f, v2_version=3)
+                    save_tags(tags, f)
                     repaired_na += 1
                     log(f"[{folder.name}] Fixed NA/fake tag on numbered file: {f.name}")
                 except Exception:
@@ -336,7 +378,7 @@ def process_folder(folder):
             h = get_hash(f)
             if h:
                 known_hashes[h] = f.name
-            title_str = cur_t if cur_t and cur_t.upper() != "NA" else f.stem
+            title_str = cur_t if cur_t and cur_t.upper() != "NA" else parse_from_filename(f.stem)[1]
             artist_str = cur_a if cur_a and cur_a.upper() != "NA" else parse_from_filename(f.stem)[0]
             known_titles.setdefault(norm_key(title_str), []).append((f.name, get_dur(f), artist_str))
         else:
@@ -344,6 +386,9 @@ def process_folder(folder):
 
     moved_dups = 0
     added_count = 0
+
+    # Handle already-clean names first, so the clean copy of a duplicate is the one kept.
+    new_files.sort(key=lambda item: clean_stem(item[0].stem) != item[0].stem)
 
     for f, tags in new_files:
         if not f.exists() or not is_file_ready(f):
@@ -364,7 +409,7 @@ def process_folder(folder):
         else:
             parsed_artist, parsed_title = parse_from_filename(f.stem)
             artist = existing_artist or parsed_artist
-            title = existing_title or parsed_title
+            title = existing_title or parsed_title or f.stem
 
         t_key = norm_key(title)
 
@@ -407,31 +452,31 @@ def process_folder(folder):
             tags.add(TPE2(encoding=Encoding.UTF16, text=album_artist))
 
         try:
-            tags.save(f, v2_version=3)
-        except Exception:
-            log(f"[{folder.name}] Skipped (in use): {f.name}")
+            save_tags(tags, f)
+            name = safe_filename(artist, title)
+            if name:
+                target = free_path(folder, name, f)
+                if dry_run:
+                    log(f"[{folder.name}] Would rename: {f.name} -> {target.name}")
+                elif target.name != f.name:
+                    f = f.rename(target)
+        except Exception as e:
+            log(f"[{folder.name}] Skipped {f.name}: {e}")
             continue
-
-        raw_name = f"{artist} - {title}.mp3" if artist else f"{title}.mp3"
-        safe_name = "".join(c for c in raw_name if c not in '<>:"/\\|?*').strip()
-        target = folder / safe_name
-
-        if target != f:
-            counter = 2
-            while target.exists() and target != f:
-                target = folder / f"{Path(safe_name).stem} ({counter}).mp3"
-                counter += 1
-            f.rename(target)
-            f = target
 
         if h:
             known_hashes[h] = f.name
         if t_key:
             known_titles.setdefault(t_key, []).append((f.name, dur, artist))
         added_count += 1
-        log(f"[{folder.name}] Added: {f.name}")
+        if not dry_run:
+            log(f"[{folder.name}] Added: {f.name}")
 
-    all_files = sorted(folder.glob("*.mp3"), key=lambda p: p.name.lower())
+    if dry_run:
+        log(f"[{folder.name}] Preview: {added_count} to add | {repaired_na} tags to fix | {moved_dups} duplicates")
+        return
+
+    all_files = sorted(mp3_files(folder), key=lambda p: p.name.lower())
     art_embedded = 0
 
     for idx, f in enumerate(all_files, 1):
@@ -465,14 +510,27 @@ def process_folder(folder):
         if changed:
             try:
                 tags.save(f, v2_version=3)
-            except Exception:
-                pass
+            except Exception as e:
+                log(f"[{folder.name}] Could not save {f.name}: {e}")
 
     log(f"[{folder.name}] Done: {len(all_files)} total | +{added_count} added | {repaired_na} NA/fake fixed | {moved_dups} moved to _duplicates | {art_embedded} covers")
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    global dry_run
+    parser = argparse.ArgumentParser(description="Tidy folders of MP3 files.")
+    parser.add_argument("folders", nargs="*", type=Path,
+                        help="folders to process (default: the two set in this script)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show what would be renamed or moved, without changing anything")
+    args = parser.parse_args(argv)
+    dry_run = args.dry_run
+
     log("=== On-demand music arrange started ===")
-    for target_folder in folders:
-        process_folder(target_folder)
+    for target_folder in args.folders or folders:
+        process_folder(target_folder.expanduser().resolve())
     log("=== All done ===")
+
+
+if __name__ == "__main__":
+    main()
